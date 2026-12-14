@@ -27,4 +27,31 @@ type Exo interface {
 	DBaaSService(ctx context.Context, name string) (svcType string, hosts []string, ipFilter []string, err error)
 	// SetDBaaSIPFilter sets the ip-filter of the named service (dispatched by type).
 	SetDBaaSIPFilter(ctx context.Context, name, svcType string, filter []string) error
+
+	// VPC mode.
+
+	// InstanceVPCIP returns the instance's IPv4 address in the given VPC.
+	InstanceVPCIP(ctx context.Context, instanceID, vpcID string) (string, error)
+	// VPCSubnets resolves subnet names or IDs of a VPC to their ID and IPv4 block.
+	VPCSubnets(ctx context.Context, vpcID string, namesOrIDs []string) ([]Subnet, error)
+	// SubnetRoutes lists the routes of a VPC subnet.
+	SubnetRoutes(ctx context.Context, vpcID, subnetID string) ([]Route, error)
+	// CreateSubnetRoute adds a route to a VPC subnet. ID is ignored.
+	CreateSubnetRoute(ctx context.Context, vpcID, subnetID string, rt Route) error
+	// DeleteSubnetRoute removes a route from a VPC subnet.
+	DeleteSubnetRoute(ctx context.Context, vpcID, subnetID, routeID string) error
+}
+
+// Subnet is a VPC subnet.
+type Subnet struct {
+	ID   string
+	CIDR string // IPv4 block, e.g. 10.1.0.0/24
+}
+
+// Route is a VPC subnet route. Target has the form "ip=<address>".
+type Route struct {
+	ID          string
+	Destination string
+	Target      string
+	Description string
 }

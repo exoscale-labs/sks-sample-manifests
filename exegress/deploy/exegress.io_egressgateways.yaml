@@ -177,7 +177,7 @@ spec:
                 type: string
               activeNodePrivateIP:
                 description: ActiveNodePrivateIP is the private-network IP of the
-                  active node.
+                  active node (its VPC address in VPC mode).
                 type: string
               conditions:
                 description: Conditions represent the latest observations of the gateway's

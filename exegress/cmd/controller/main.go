@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -40,8 +41,28 @@ func run() error {
 	apiSecret := os.Getenv("EXOSCALE_API_SECRET")
 	zone := os.Getenv("EXOSCALE_ZONE")
 	pnID := os.Getenv("EXEGRESS_PN_ID")
-	if apiKey == "" || apiSecret == "" || zone == "" || pnID == "" {
-		return fmt.Errorf("EXOSCALE_API_KEY, EXOSCALE_API_SECRET, EXOSCALE_ZONE, EXEGRESS_PN_ID are required")
+	vpcID := os.Getenv("EXEGRESS_VPC_ID")
+	if apiKey == "" || apiSecret == "" || zone == "" {
+		return fmt.Errorf("EXOSCALE_API_KEY, EXOSCALE_API_SECRET, EXOSCALE_ZONE are required")
+	}
+	// Exactly one mode: Private Network (EXEGRESS_PN_ID) or VPC
+	// (EXEGRESS_VPC_ID + EXEGRESS_VPC_SUBNETS, comma-separated names or IDs).
+	var vpc *controller.VPCConfig
+	switch {
+	case pnID != "" && vpcID != "":
+		return fmt.Errorf("set either EXEGRESS_PN_ID or EXEGRESS_VPC_ID, not both")
+	case vpcID != "":
+		vpc = &controller.VPCConfig{ID: vpcID}
+		for _, s := range strings.Split(os.Getenv("EXEGRESS_VPC_SUBNETS"), ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				vpc.Subnets = append(vpc.Subnets, s)
+			}
+		}
+		if len(vpc.Subnets) == 0 {
+			return fmt.Errorf("EXEGRESS_VPC_SUBNETS is required with EXEGRESS_VPC_ID")
+		}
+	case pnID == "":
+		return fmt.Errorf("EXEGRESS_PN_ID or EXEGRESS_VPC_ID is required")
 	}
 	stateNS := env("EXEGRESS_STATE_NAMESPACE", "kube-system")
 	stateCM := env("EXEGRESS_STATE_CONFIGMAP", "exegress-state")
@@ -74,13 +95,19 @@ func run() error {
 		Client:           mgr.GetClient(),
 		Exo:              exo,
 		PrivateNetworkID: pnID,
+		VPC:              vpc,
 		StateNamespace:   stateNS,
 		StateConfigMap:   stateCM,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 
-	log.Info("starting exegress controller", "zone", zone, "privateNetwork", pnID,
-		"stateConfigMap", stateNS+"/"+stateCM)
+	if vpc != nil {
+		log.Info("starting exegress controller (VPC mode)", "zone", zone, "vpc", vpc.ID,
+			"subnets", vpc.Subnets, "stateConfigMap", stateNS+"/"+stateCM)
+	} else {
+		log.Info("starting exegress controller", "zone", zone, "privateNetwork", pnID,
+			"stateConfigMap", stateNS+"/"+stateCM)
+	}
 	return mgr.Start(ctx)
 }

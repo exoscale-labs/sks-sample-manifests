@@ -3,7 +3,7 @@ module github.com/coe-dev/exegress
 go 1.26.0
 
 require (
-	github.com/exoscale/egoscale/v3 v3.1.40
+	github.com/exoscale/egoscale/v3 v3.1.68
 	k8s.io/api v0.36.2
 	k8s.io/apimachinery v0.36.2
 	k8s.io/client-go v0.36.0

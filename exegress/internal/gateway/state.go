@@ -11,6 +11,17 @@ type GatewayState struct {
 	Destinations     []string `json:"destinations"`
 	PublicIface      string   `json:"publicIface"`
 	PrivateIface     string   `json:"privateIface"`
+	// Mode is "vpc" in VPC mode, empty for Private Network mode.
+	Mode string `json:"mode,omitempty"`
+	// VPCSubnets are the configured VPC subnets (VPC mode only). The agent
+	// routes via the .1 of the subnet its private interface is in.
+	VPCSubnets []VPCSubnet `json:"vpcSubnets,omitempty"`
+}
+
+// VPCSubnet is a VPC subnet block and its router address (the block's .1).
+type VPCSubnet struct {
+	CIDR    string `json:"cidr"`
+	Gateway string `json:"gateway"`
 }
 
 // State is the full document written to the exegress-state ConfigMap.

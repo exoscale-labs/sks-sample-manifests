@@ -215,3 +215,65 @@ func hostsFromURI(uri string) []string {
 	}
 	return []string{u.Hostname()}
 }
+
+func (e *egoClient) InstanceVPCIP(ctx context.Context, instanceID, vpcID string) (string, error) {
+	in, err := e.c.GetInstance(ctx, v3.UUID(instanceID))
+	if err != nil {
+		return "", fmt.Errorf("get instance %q: %w", instanceID, err)
+	}
+	if in.Vpc != nil && in.Vpc.ID.String() == vpcID {
+		for _, s := range in.Vpc.Subnets {
+			if s.Ipv4 != nil && !s.Ipv4.IsUnspecified() {
+				return s.Ipv4.String(), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("instance %q has no IPv4 address in VPC %q", instanceID, vpcID)
+}
+
+func (e *egoClient) VPCSubnets(ctx context.Context, vpcID string, namesOrIDs []string) ([]Subnet, error) {
+	resp, err := e.c.ListSubnets(ctx, v3.UUID(vpcID))
+	if err != nil {
+		return nil, fmt.Errorf("list subnets of VPC %q: %w", vpcID, err)
+	}
+	out := make([]Subnet, 0, len(namesOrIDs))
+	for _, n := range namesOrIDs {
+		s, err := resp.FindListSubnetEntry(n)
+		if err != nil {
+			return nil, fmt.Errorf("subnet %q in VPC %q: %w", n, vpcID, err)
+		}
+		out = append(out, Subnet{ID: s.ID.String(), CIDR: s.Ipv4Block})
+	}
+	return out, nil
+}
+
+func (e *egoClient) SubnetRoutes(ctx context.Context, vpcID, subnetID string) ([]Route, error) {
+	resp, err := e.c.ListRoutes(ctx, v3.UUID(vpcID), v3.UUID(subnetID))
+	if err != nil {
+		return nil, fmt.Errorf("list routes of subnet %q: %w", subnetID, err)
+	}
+	out := make([]Route, 0, len(resp.Routes))
+	for _, r := range resp.Routes {
+		out = append(out, Route{ID: r.ID.String(), Destination: r.Destination, Target: r.Target, Description: r.Description})
+	}
+	return out, nil
+}
+
+func (e *egoClient) CreateSubnetRoute(ctx context.Context, vpcID, subnetID string, rt Route) error {
+	_, err := e.c.CreateRoute(ctx, v3.UUID(vpcID), v3.UUID(subnetID), v3.CreateRouteRequest{
+		Destination: rt.Destination,
+		Target:      rt.Target,
+		Description: rt.Description,
+	})
+	if err != nil {
+		return fmt.Errorf("create route %s -> %s in subnet %q: %w", rt.Destination, rt.Target, subnetID, err)
+	}
+	return nil
+}
+
+func (e *egoClient) DeleteSubnetRoute(ctx context.Context, vpcID, subnetID, routeID string) error {
+	if err := e.c.DeleteRoute(ctx, v3.UUID(vpcID), v3.UUID(subnetID), v3.UUID(routeID)); err != nil {
+		return fmt.Errorf("delete route %q in subnet %q: %w", routeID, subnetID, err)
+	}
+	return nil
+}
