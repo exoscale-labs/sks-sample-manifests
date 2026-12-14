@@ -18,6 +18,13 @@ type Fake struct {
 	Attachments map[string][]string
 	// DBaaS maps service name -> fake service (type, hosts, ip-filter).
 	DBaaS map[string]*FakeDBaaS
+	// VPCIPs maps "instanceID/vpcID" -> VPC address.
+	VPCIPs map[string]string
+	// Subnets maps subnet name or ID -> subnet (one VPC is enough for tests).
+	Subnets map[string]Subnet
+	// Routes maps subnet ID -> routes.
+	Routes map[string][]Route
+	nextID int
 }
 
 // FakeDBaaS is a stand-in DBaaS service for tests.
@@ -35,7 +42,58 @@ func NewFake() *Fake {
 		EIPAddr:         map[string]string{},
 		Attachments:     map[string][]string{},
 		DBaaS:           map[string]*FakeDBaaS{},
+		VPCIPs:          map[string]string{},
+		Subnets:         map[string]Subnet{},
+		Routes:          map[string][]Route{},
 	}
+}
+
+func (f *Fake) InstanceVPCIP(_ context.Context, instanceID, vpcID string) (string, error) {
+	ip, ok := f.VPCIPs[instanceID+"/"+vpcID]
+	if !ok {
+		return "", fmt.Errorf("instance %q has no address in VPC %q", instanceID, vpcID)
+	}
+	return ip, nil
+}
+
+func (f *Fake) VPCSubnets(_ context.Context, _ string, namesOrIDs []string) ([]Subnet, error) {
+	out := make([]Subnet, 0, len(namesOrIDs))
+	for _, n := range namesOrIDs {
+		s, ok := f.Subnets[n]
+		if !ok {
+			return nil, fmt.Errorf("subnet %q not found", n)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func (f *Fake) SubnetRoutes(_ context.Context, _, subnetID string) ([]Route, error) {
+	return append([]Route(nil), f.Routes[subnetID]...), nil
+}
+
+func (f *Fake) CreateSubnetRoute(_ context.Context, _, subnetID string, rt Route) error {
+	for _, r := range f.Routes[subnetID] {
+		if r.Destination == rt.Destination {
+			return fmt.Errorf("route to %s already exists", rt.Destination)
+		}
+	}
+	f.nextID++
+	rt.ID = fmt.Sprintf("route-%d", f.nextID)
+	f.Routes[subnetID] = append(f.Routes[subnetID], rt)
+	return nil
+}
+
+func (f *Fake) DeleteSubnetRoute(_ context.Context, _, subnetID, routeID string) error {
+	cur := f.Routes[subnetID]
+	out := cur[:0:0]
+	for _, r := range cur {
+		if r.ID != routeID {
+			out = append(out, r)
+		}
+	}
+	f.Routes[subnetID] = out
+	return nil
 }
 
 func (f *Fake) DBaaSService(_ context.Context, name string) (string, []string, []string, error) {

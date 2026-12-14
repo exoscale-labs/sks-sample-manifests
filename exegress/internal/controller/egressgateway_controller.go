@@ -30,15 +30,28 @@ const (
 	defaultPrivateIface    = "eth1"
 	defaultResolveInterval = 30 * time.Second
 	defaultDNSGrace        = 300 * time.Second
+	routeDescPrefix        = "exegress:"
 )
+
+// VPCConfig selects VPC mode: the gateway is reached through VPC subnet routes
+// instead of an on-node next hop on a Private Network.
+type VPCConfig struct {
+	ID string
+	// Subnets (names or IDs) whose members send egress traffic through the
+	// gateway. Every subnet gets one route per destination.
+	Subnets []string
+}
 
 // EgressGatewayReconciler reconciles EgressGateway objects.
 type EgressGatewayReconciler struct {
 	client.Client
-	Exo              exoscale.Exo
+	Exo exoscale.Exo
+	// PrivateNetworkID is used in Private Network mode (VPC == nil).
 	PrivateNetworkID string
-	StateNamespace   string
-	StateConfigMap   string
+	// VPC, when set, selects VPC mode.
+	VPC            *VPCConfig
+	StateNamespace string
+	StateConfigMap string
 	// LookupHost resolves a hostname to IP strings. Defaults to the system
 	// resolver; overridable in tests.
 	LookupHost func(ctx context.Context, host string) ([]string, error)
@@ -61,7 +74,12 @@ func (r *EgressGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, &egw); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetWindow(req.Name)
-			// Object gone: drop it from the shared state.
+			// Object gone: remove its VPC routes and drop it from the shared state.
+			if r.VPC != nil {
+				if err := r.reconcileRoutes(ctx, req.Name, nil, ""); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
 			if err := r.writeState(ctx); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -90,7 +108,12 @@ func (r *EgressGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("resolve instance for node %q: %w", active, err)
 	}
-	privIP, err := r.Exo.InstancePrivateIP(ctx, instanceID, r.PrivateNetworkID)
+	var privIP string
+	if r.VPC != nil {
+		privIP, err = r.Exo.InstanceVPCIP(ctx, instanceID, r.VPC.ID)
+	} else {
+		privIP, err = r.Exo.InstancePrivateIP(ctx, instanceID, r.PrivateNetworkID)
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("resolve private IP for node %q: %w", active, err)
 	}
@@ -109,6 +132,12 @@ func (r *EgressGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	resolved, dynamic, err := r.resolveDestinations(ctx, &egw, addr)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	if r.VPC != nil {
+		if err := r.reconcileRoutes(ctx, egw.Name, resolved, privIP); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	egw.Status.ActiveNode = active
@@ -259,6 +288,90 @@ func (r *EgressGatewayReconciler) reconcileAttachment(ctx context.Context, eipID
 	return nil
 }
 
+// reconcileRoutes makes the VPC subnet routes of one EgressGateway match
+// dests -> ip=gwIP in every configured subnet. Routes are recognised by their
+// description ("exegress:<name>"). A route cannot be updated, so a route with
+// the wrong target is deleted and created again. nil dests removes all routes.
+func (r *EgressGatewayReconciler) reconcileRoutes(ctx context.Context, name string, dests []string, gwIP string) error {
+	l := log.FromContext(ctx)
+	subnets, err := r.Exo.VPCSubnets(ctx, r.VPC.ID, r.VPC.Subnets)
+	if err != nil {
+		return err
+	}
+	desc := routeDescPrefix + name
+	target := "ip=" + gwIP
+	want := map[string]bool{}
+	for _, d := range dests {
+		want[normCIDR(d)] = true
+	}
+	for _, s := range subnets {
+		routes, err := r.Exo.SubnetRoutes(ctx, r.VPC.ID, s.ID)
+		if err != nil {
+			return err
+		}
+		have := map[string]bool{}
+		for _, rt := range routes {
+			if rt.Description != desc {
+				continue
+			}
+			d := normCIDR(rt.Destination)
+			if want[d] && rt.Target == target && !have[d] {
+				have[d] = true
+				continue
+			}
+			if err := r.Exo.DeleteSubnetRoute(ctx, r.VPC.ID, s.ID, rt.ID); err != nil {
+				return err
+			}
+			l.Info("deleted VPC route", "subnet", s.ID, "destination", rt.Destination, "target", rt.Target)
+		}
+		for _, d := range dedupeSorted(dests) {
+			if have[normCIDR(d)] {
+				continue
+			}
+			rt := exoscale.Route{Destination: normCIDR(d), Target: target, Description: desc}
+			if err := r.Exo.CreateSubnetRoute(ctx, r.VPC.ID, s.ID, rt); err != nil {
+				return err
+			}
+			have[normCIDR(d)] = true
+			l.Info("created VPC route", "subnet", s.ID, "destination", rt.Destination, "target", target)
+		}
+	}
+	return nil
+}
+
+// normCIDR returns the canonical form of a CIDR or bare IPv4 address
+// ("192.0.2.25" -> "192.0.2.25/32"); unparsable input is returned unchanged.
+func normCIDR(s string) string {
+	if !strings.Contains(s, "/") {
+		s += "/32"
+	}
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		return s
+	}
+	return n.String()
+}
+
+// vpcSubnetState lists the configured subnets with their router address
+// (first address of the block), for the node agent.
+func (r *EgressGatewayReconciler) vpcSubnetState(ctx context.Context) ([]gateway.VPCSubnet, error) {
+	subnets, err := r.Exo.VPCSubnets(ctx, r.VPC.ID, r.VPC.Subnets)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gateway.VPCSubnet, 0, len(subnets))
+	for _, s := range subnets {
+		_, n, err := net.ParseCIDR(s.CIDR)
+		if err != nil || n.IP.To4() == nil {
+			return nil, fmt.Errorf("subnet %q has no IPv4 block (%q)", s.ID, s.CIDR)
+		}
+		gw := append(net.IP(nil), n.IP.To4()...)
+		gw[3]++ // network address + 1; no carry, the lowest bit is 0 for any prefix < /32
+		out = append(out, gateway.VPCSubnet{CIDR: n.String(), Gateway: gw.String()})
+	}
+	return out, nil
+}
+
 // eligibleNodes returns the nodes matching the selector with readiness and
 // schedulability (cordoned nodes are flagged so the gateway moves off them).
 func (r *EgressGatewayReconciler) eligibleNodes(ctx context.Context, sel metav1.LabelSelector) ([]gateway.NodeInfo, error) {
@@ -300,6 +413,15 @@ func (r *EgressGatewayReconciler) writeState(ctx context.Context) error {
 		return err
 	}
 	var st gateway.State
+	var mode string
+	var vpcSubnets []gateway.VPCSubnet
+	if r.VPC != nil {
+		mode = "vpc"
+		var err error
+		if vpcSubnets, err = r.vpcSubnetState(ctx); err != nil {
+			return err
+		}
+	}
 	for i := range list.Items {
 		egw := &list.Items[i]
 		if egw.Status.ActiveNode == "" || !egw.Status.EIPAttached {
@@ -325,6 +447,8 @@ func (r *EgressGatewayReconciler) writeState(ctx context.Context) error {
 			Destinations:     dests,
 			PublicIface:      ifaceOr(egw.Spec.Interfaces.Public, defaultPublicIface),
 			PrivateIface:     ifaceOr(egw.Spec.Interfaces.Private, defaultPrivateIface),
+			Mode:             mode,
+			VPCSubnets:       vpcSubnets,
 		})
 	}
 	sort.Slice(st.Gateways, func(i, j int) bool { return st.Gateways[i].Name < st.Gateways[j].Name })

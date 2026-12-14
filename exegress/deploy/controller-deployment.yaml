@@ -3,7 +3,9 @@
 # this manifest.
 #
 #   Secret    exegress-exoscale-creds : EXOSCALE_API_KEY, EXOSCALE_API_SECRET
-#   ConfigMap exegress-config         : EXOSCALE_ZONE, EXEGRESS_PN_ID, EXEGRESS_LEADER_ELECT
+#   ConfigMap exegress-config         : EXOSCALE_ZONE, EXEGRESS_LEADER_ELECT and either
+#                                       EXEGRESS_PN_ID (Private Network) or
+#                                       EXEGRESS_VPC_ID + EXEGRESS_VPC_SUBNETS (VPC)
 #
 apiVersion: apps/v1
 kind: Deployment

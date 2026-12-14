@@ -69,7 +69,8 @@ type EgressGatewayStatus struct {
 	// ActiveNode is the node currently holding the Elastic IP.
 	// +optional
 	ActiveNode string `json:"activeNode,omitempty"`
-	// ActiveNodePrivateIP is the private-network IP of the active node.
+	// ActiveNodePrivateIP is the private-network IP of the active node (its VPC
+	// address in VPC mode).
 	// +optional
 	ActiveNodePrivateIP string `json:"activeNodePrivateIP,omitempty"`
 	// EIPAttached reports whether the EIP is attached to the active node.

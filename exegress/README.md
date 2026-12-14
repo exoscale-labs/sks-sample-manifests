@@ -59,7 +59,8 @@ conntrack reverses both SNATs, and it lands back in the pod.
 
 ## Prerequisites
 
-- SKS nodepool attached to a **managed private network**.
+- SKS nodepool attached to a **managed private network**, or to a **VPC**
+  (see [VPC mode](#vpc-mode)).
 - CNI does pod→node masquerade by default. **Validated on both Calico
   (`natOutgoing`) and Cilium** on managed SKS — egress and failover work the
   same on each.
@@ -91,6 +92,9 @@ kubectl -n kube-system create configmap exegress-config \
   --from-literal=EXOSCALE_ZONE=de-fra-1 \
   --from-literal=EXEGRESS_PN_ID=<private-network-uuid> \
   --from-literal=EXEGRESS_LEADER_ELECT=true
+# VPC instead of a private network: replace EXEGRESS_PN_ID with
+#   --from-literal=EXEGRESS_VPC_ID=<vpc-uuid> \
+#   --from-literal=EXEGRESS_VPC_SUBNETS=<subnet>[,<subnet>...]   # names or IDs
 
 kubectl apply -f deploy/controller-deployment.yaml
 
@@ -128,7 +132,75 @@ iterating without building an image:
 ```bash
 EXOSCALE_API_KEY=… EXOSCALE_API_SECRET=… EXOSCALE_ZONE=de-fra-1 \
   EXEGRESS_PN_ID=<private-network-uuid> go run ./cmd/controller
+# VPC mode: EXEGRESS_VPC_ID=<vpc-uuid> EXEGRESS_VPC_SUBNETS=<subnet>[,<subnet>...]
 ```
+
+## VPC mode
+
+Exoscale Private Networks are being replaced by VPCs. A VPC is routed (L3):
+the virtual router answers ARP, so the on-node route `<dest> via <gateway-ip>`
+that Private Network mode uses is ignored. The platform only delivers a packet
+to an instance if its destination is in a subnet block or covered by a **VPC
+subnet route**. VPC mode therefore works like this:
+
+- The controller looks up the gateway node's VPC address and keeps one subnet
+  route `<dest> -> ip=<gateway VPC address>` per destination in **every
+  configured subnet** (description `exegress:<EgressGateway name>`). On
+  failover it moves the routes together with the EIP (delete + create, a route
+  cannot be updated); when the EgressGateway is deleted it deletes them.
+- The node agent routes each destination via the router of the node's own
+  subnet (the subnet's `.1`) on `eth1`, and adds routes for the other
+  configured subnets via that `.1` (cross-subnet traffic in a VPC needs an OS
+  route, see the community docs, "Cross Subnet Communication").
+- The gateway node SNATs to the EIP exactly as in Private Network mode.
+
+Configure it with `EXEGRESS_VPC_ID` and `EXEGRESS_VPC_SUBNETS` (comma-separated
+subnet names or IDs: all subnets whose nodes send egress traffic) instead of
+`EXEGRESS_PN_ID`. Setting both is an error.
+
+Requirements:
+
+- **Gateway-eligible nodes must be in a nodepool created with
+  `--ip-forwarding`.** The gateway delivers replies back into the VPC with the
+  external destination as source address, and the platform drops packets
+  whose source is not the instance's own address unless IP forwarding is
+  enabled on the instance. The flag only applies to nodes created after it is
+  set, so use a dedicated nodepool for the eligible nodes, for example:
+
+  ```bash
+  exo compute sks nodepool add <cluster> egress -z <zone> --size 2 \
+    --vpc <vpc> --vpc-subnet <subnet> --ip-forwarding \
+    --label exegress.io/eligible=true --security-group <sks-sg>
+  ```
+
+- The nodes' security group must allow traffic from the VPC range (the
+  gateway receives packets from the workers' VPC addresses).
+- The API key additionally needs VPC read (instances, subnets) and subnet
+  route list/create/delete.
+
+**Failover is slower in VPC mode: plan for 1 to 2 minutes.** A route change
+takes 15 to 80 s to apply in the VPC, so traffic reaches the new gateway only
+after that, on top of the time Kubernetes needs to mark the old node NotReady
+(~50 s). In Private Network mode the agent switches routes on the nodes
+directly. See the test results below.
+
+### Validated end-to-end (VPC mode, SKS starter, ch-gva-2, Calico)
+
+Setup: VPC with two subnets; nodepool `gw` (2 nodes, `--ip-forwarding`,
+gateway-eligible) in subnet `gw`, nodepool `work` (1 node, no IP forwarding)
+in subnet `work`; `EXEGRESS_VPC_SUBNETS=gw,work`; controller run
+out-of-cluster; a test VM echoing the client address as the destination.
+
+| Test | Result |
+|---|---|
+| SKS VPC node networking | `eth1` gets a `/32` and `<subnet> via <.1>` from DHCP; the agent finds its subnet from that route |
+| Pod on the worker in the **other subnet** → destination | returned the EIP; first switch ~42 s after the routes were created |
+| Pod on the non-active eligible node (same subnet as the gateway) | returned the EIP |
+| Routes | one route `<dest>/32 -> ip=<gateway VPC IP>` per subnet, description `exegress:<name>` |
+| Failover 1 (`exo compute instance stop` active node) | outage 69 s: node NotReady after 47 s, controller moved EIP + routes 9 s later, traffic back 16 s after that |
+| Failover 2 | outage 132 s: NotReady after 48 s, EIP + routes moved 9 s later, traffic back 77 s after that |
+| Stickiness | restarted node did not take the gateway back |
+| Delete the `EgressGateway` | its routes removed from both subnets |
 
 ## Dynamic destinations: FQDN & Exoscale DBaaS
 
@@ -167,7 +239,9 @@ How it handles short TTLs (see `deploy/example-egressgateway-dbaas.yaml`):
 
 **IAM scope:** with DBaaS features the controller's API key additionally needs
 DBaaS read + update (for the ip-filter). Without `dbaasServices`, only
-compute-instance read + private-network read + elastic-IP attach/detach.
+compute-instance read + private-network read + elastic-IP attach/detach
+(VPC mode: VPC read + subnet route list/create/delete instead of
+private-network read).
 
 ## High availability & node eviction
 
@@ -181,7 +255,7 @@ compute-instance read + private-network read + elastic-IP attach/detach.
 - The node agent re-applies its datapath on a timer, so it self-heals after pod
   restarts, DHCP renewals, or netplan reloads.
 
-## Validated end-to-end (SKS, de-fra-1, on both Calico and Cilium)
+## Validated end-to-end (Private Network mode, SKS, de-fra-1, on both Calico and Cilium)
 
 | Test | Result |
 |---|---|
@@ -206,4 +280,5 @@ datapath backend, on self-managed-CNI clusters via Cilium Egress Gateway.
   and reconnect (acceptable for SMTP-style traffic).
 - The controller resolves node private IPs via the Exoscale API (SKS reports the
   node's *public* IP as the Kubernetes `InternalIP`).
+- VPC mode: failover takes 1 to 2 min (VPC route propagation); IPv4 only.
 - Experimental: see the banner at the top.

@@ -101,3 +101,83 @@ func TestResolveDBaaSAndIPFilter(t *testing.T) {
 		t.Fatalf("ip-filter not idempotent: got %v", fake.DBaaS["pg1"].IPFilter)
 	}
 }
+
+func vpcReconciler(fake *exoscale.Fake) *EgressGatewayReconciler {
+	fake.Subnets["app"] = exoscale.Subnet{ID: "sub-app", CIDR: "10.1.0.0/24"}
+	fake.Subnets["db"] = exoscale.Subnet{ID: "sub-db", CIDR: "10.2.0.0/24"}
+	r := reconciler(fake, nil)
+	r.VPC = &VPCConfig{ID: "vpc1", Subnets: []string{"app", "db"}}
+	return r
+}
+
+func routesOf(fake *exoscale.Fake, subnet string) map[string]string {
+	out := map[string]string{}
+	for _, rt := range fake.Routes[subnet] {
+		out[rt.Destination] = rt.Target + " " + rt.Description
+	}
+	return out
+}
+
+// VPC mode: one route per destination in every subnet; moving the gateway
+// re-creates them with the new target; other routes are left alone; nil
+// destinations (gateway deleted) removes only this gateway's routes.
+func TestReconcileRoutesCreateMoveDelete(t *testing.T) {
+	fake := exoscale.NewFake()
+	r := vpcReconciler(fake)
+	ctx := context.Background()
+	fake.Routes["sub-app"] = []exoscale.Route{{ID: "foreign", Destination: "10.9.0.0/16", Target: "ip=10.1.0.9", Description: "vpn"}}
+
+	if err := r.reconcileRoutes(ctx, "gw", []string{"192.0.2.25", "198.51.100.0/24"}, "10.1.0.10"); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"192.0.2.25/32":   "ip=10.1.0.10 exegress:gw",
+		"198.51.100.0/24": "ip=10.1.0.10 exegress:gw",
+	}
+	if got := routesOf(fake, "sub-db"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("db routes: want %v got %v", want, got)
+	}
+
+	// Idempotent: no changes (same route IDs) on a second pass.
+	before := append([]exoscale.Route(nil), fake.Routes["sub-db"]...)
+	if err := r.reconcileRoutes(ctx, "gw", []string{"192.0.2.25/32", "198.51.100.0/24"}, "10.1.0.10"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, fake.Routes["sub-db"]) {
+		t.Fatalf("second pass changed routes: %v -> %v", before, fake.Routes["sub-db"])
+	}
+
+	// Failover: target moves, one destination dropped.
+	if err := r.reconcileRoutes(ctx, "gw", []string{"192.0.2.25/32"}, "10.1.0.11"); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string]string{
+		"10.9.0.0/16":   "ip=10.1.0.9 vpn",
+		"192.0.2.25/32": "ip=10.1.0.11 exegress:gw",
+	}
+	if got := routesOf(fake, "sub-app"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("app routes after move: want %v got %v", want, got)
+	}
+
+	// Delete: only the foreign route stays.
+	if err := r.reconcileRoutes(ctx, "gw", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := routesOf(fake, "sub-app"); !reflect.DeepEqual(got, map[string]string{"10.9.0.0/16": "ip=10.1.0.9 vpn"}) {
+		t.Fatalf("app routes after delete: %v", got)
+	}
+	if len(fake.Routes["sub-db"]) != 0 {
+		t.Fatalf("db routes after delete: %v", fake.Routes["sub-db"])
+	}
+}
+
+func TestVPCSubnetStateGateway(t *testing.T) {
+	r := vpcReconciler(exoscale.NewFake())
+	got, err := r.vpcSubnetState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].CIDR != "10.1.0.0/24" || got[0].Gateway != "10.1.0.1" || got[1].Gateway != "10.2.0.1" {
+		t.Fatalf("unexpected subnet state %+v", got)
+	}
+}
